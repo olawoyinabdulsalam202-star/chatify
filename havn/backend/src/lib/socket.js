@@ -52,6 +52,7 @@ const userSocketMap = {}; // { userId: Set<socketId> }
 const PRESENCE_GRACE_MS = ENV.PRESENCE_GRACE_MS;
 const pendingOfflineTimers = {}; // { userId: Timeout }
 const pendingCalls = new Map();
+const activeCalls = new Map();
 const callAttempts = new Map();
 
 function clearPendingForPair(firstId, secondId) {
@@ -238,6 +239,7 @@ io.on("connection", (socket) => {
   for (const [callId, call] of pendingCalls) {
     if (call.to !== String(userId) || call.delivered) continue;
     call.delivered = true;
+    activeCalls.set(callId, call);
     io.to(socket.id).emit("incomingCall", {
       callId, from: call.from, fromName: call.fromName, fromAvatar: call.fromAvatar,
       fromIsBadged: call.fromIsBadged, offer: call.offer, callType: call.callType,
@@ -312,8 +314,26 @@ io.on("connection", (socket) => {
   // Purely ephemeral relay: nothing here is written to the database, so no
   // call history/log is ever kept server-side.
 
-  socket.on("callUser", async ({ to, offer, callType }) => {
+  socket.on("callUser", async ({ to, offer, callType, callId: requestedCallId, iceRestart }) => {
     if (!to || !offer || !["audio", "video"].includes(callType)) return;
+    const existingCall = requestedCallId && activeCalls.get(String(requestedCallId));
+    if (iceRestart && existingCall && existingCall.from === String(userId) && existingCall.to === String(to)) {
+      const targetSocketId = getReceiverSocketId(to);
+      if (targetSocketId) {
+        existingCall.offer = offer;
+        io.to(targetSocketId).emit("incomingCall", {
+          callId: existingCall.callId,
+          from: existingCall.from,
+          fromName: existingCall.fromName,
+          fromAvatar: existingCall.fromAvatar,
+          fromIsBadged: existingCall.fromIsBadged,
+          offer,
+          callType: existingCall.callType,
+          iceRestart: true,
+        });
+      }
+      return;
+    }
     if (!callRateAllowed(userId)) {
       socket.emit("callUnavailable", { to, message: "Too many calls. Try again in a minute." });
       return;
@@ -330,7 +350,7 @@ io.on("connection", (socket) => {
         socket.emit("callUnavailable", { to, reconnecting: false });
         return;
       }
-      const callId = randomUUID();
+      const callId = String(requestedCallId || randomUUID());
       const call = {
         callId, from: String(userId), to: String(to), fromName: socket.user.fullName,
         fromAvatar: socket.user.profilePic || "", fromIsBadged: !!socket.user.isBadged,
@@ -339,6 +359,7 @@ io.on("connection", (socket) => {
       call.timer = setTimeout(async () => {
         if (!pendingCalls.has(callId)) return;
         pendingCalls.delete(callId);
+        activeCalls.delete(callId);
         io.to(`user:${call.from}`).emit("callNoAnswer", { callId, to: call.to });
         io.to(`user:${call.to}`).emit("callEnded", { callId, from: call.from });
         sendPushToUser(call.to, { kind: "callCancelled", callId, title: "Call ended", body: "" });
@@ -358,7 +379,18 @@ io.on("connection", (socket) => {
       });
       return;
     }
-    const callId = randomUUID();
+    const callId = String(requestedCallId || randomUUID());
+    const call = {
+      callId,
+      from: String(userId),
+      to: String(to),
+      fromName: socket.user.fullName,
+      fromAvatar: socket.user.profilePic || "",
+      fromIsBadged: !!socket.user.isBadged,
+      offer,
+      callType,
+    };
+    activeCalls.set(callId, call);
     socket.emit("callStarted", { callId, to: String(to) });
     io.to(targetSocketId).emit("incomingCall", {
       callId,
@@ -384,37 +416,29 @@ io.on("connection", (socket) => {
     });
   });
 
-  socket.on("answerCall", ({ to, answer, callId }) => {
+  socket.on("answerCall", ({ to, answer, callId, iceRestart }) => {
     const pending = clearPendingForPair(userId, to);
+    const answeredCallId = callId || pending?.callId;
+    if (pending && answeredCallId) activeCalls.set(String(answeredCallId), pending);
     if (!pending && callId) sendPushToUser(userId, { kind: "callCancelled", callId, title: "Call answered", body: "" });
-    const targetSocketId = getReceiverSocketId(to);
-    if (targetSocketId) {
-      io.to(targetSocketId).emit("callAnswered", { from: userId, answer, callId: callId || pending?.callId });
-    }
+    if (hasLiveSocket(to)) io.to(`user:${to}`).emit("callAnswered", { from: userId, answer, callId: answeredCallId, iceRestart: !!iceRestart });
   });
 
-  socket.on("iceCandidate", ({ to, candidate }) => {
-    const targetSocketId = getReceiverSocketId(to);
-    if (targetSocketId) {
-      io.to(targetSocketId).emit("iceCandidate", { from: userId, candidate });
-    }
+  socket.on("iceCandidate", ({ to, candidate, callId, iceRestart }) => {
+    if (hasLiveSocket(to)) io.to(`user:${to}`).emit("iceCandidate", { from: userId, candidate, callId, iceRestart: !!iceRestart });
   });
 
   socket.on("declineCall", ({ to, callId }) => {
     const pending = clearPendingForPair(userId, to);
+    activeCalls.delete(String(callId || pending?.callId || ""));
     if (!pending && callId) sendPushToUser(userId, { kind: "callCancelled", callId, title: "Call declined", body: "" });
-    const targetSocketId = getReceiverSocketId(to);
-    if (targetSocketId) {
-      io.to(targetSocketId).emit("callDeclined", { from: userId, callId });
-    }
+    if (hasLiveSocket(to)) io.to(`user:${to}`).emit("callDeclined", { from: userId, callId });
   });
 
   socket.on("endCall", async ({ to, callId, duration, callType }) => {
     const pending = clearPendingForPair(userId, to);
-    const targetSocketId = getReceiverSocketId(to);
-    if (targetSocketId) {
-      io.to(targetSocketId).emit("callEnded", { from: userId, callId });
-    }
+    activeCalls.delete(String(callId || pending?.callId || ""));
+    if (hasLiveSocket(to)) io.to(`user:${to}`).emit("callEnded", { from: userId, callId });
     if (!pending && duration != null) await createCallHistory({ from: String(userId), to: String(to), callType: callType === "video" ? "video" : "audio" }, "ended", duration);
     if (!pending) sendPushToUser(to, { kind: "callCancelled", callId: callId || "", title: "Call ended", body: "" });
   });

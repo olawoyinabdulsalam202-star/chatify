@@ -14,6 +14,15 @@ import { dismissIncomingCall } from "../lib/callNotifications";
 
 function timeLabel(seconds) { return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`; }
 
+function runCallEffect(label, action) {
+  try {
+    const result = action();
+    result?.catch?.((error) => console.warn(`CALL: ${label} failed`, error.message));
+  } catch (error) {
+    console.warn(`CALL: ${label} failed`, error.message);
+  }
+}
+
 export default function CallScreen() {
   useKeepAwake();
   const params = useLocalSearchParams();
@@ -49,23 +58,24 @@ export default function CallScreen() {
 
   useEffect(() => {
     const timer = setInterval(tick, 1000);
-    if (callState === "incoming") Vibration.vibrate([0, 900, 500, 900], true);
-    return () => { clearInterval(timer); Vibration.cancel(); };
+    if (callState === "incoming") runCallEffect("vibration", () => Vibration.vibrate([300, 500, 300, 500], true));
+    return () => { clearInterval(timer); runCallEffect("stop vibration", () => Vibration.cancel()); };
   }, [callState, tick]);
-  useEffect(() => { if (callState === "idle" && callId) dismissIncomingCall(callId); }, [callState, callId]);
+  useEffect(() => { if (callState === "idle" && callId) runCallEffect("dismiss notification", () => dismissIncomingCall(callId)); }, [callState, callId]);
   useEffect(() => {
     if (callState !== "incoming") return;
-    notifee.getNotificationSettings().then((settings) => {
+    runCallEffect("notification settings", async () => {
+      const settings = await notifee.getNotificationSettings();
       if (settings.android?.fullScreenIntent === false) showDialog("Allow full-screen calls", "Enable full-screen notifications so Havn can show incoming calls over your lock screen.", [
         { text: "Later", style: "cancel" },
-        { text: "Open settings", onPress: () => notifee.openFullScreenIntentSettings().catch(() => Linking.openSettings()) },
+        { text: "Open settings", onPress: () => runCallEffect("open full-screen settings", () => notifee.openFullScreenIntentSettings().catch(() => Linking.openSettings())) },
       ]);
-    }).catch(() => {});
+    });
   }, [callState]);
 
   if (!peer) return <View style={styles.root}><Text style={styles.state}>Waiting for the incoming call...</Text><Pressable onPress={() => router.back()} style={styles.dismiss}><Text style={styles.state}>Close</Text></Pressable></View>;
   const incoming = callState === "incoming";
-  const label = incoming ? "Incoming call" : callState === "calling" ? `Calling ${peer.name}...` : callState === "ringingOffline" ? `Ringing ${peer.name}'s phone...` : callState === "ringing" ? `Ringing ${peer.name}...` : callState === "reconnecting" ? "Reconnecting" : callState === "connected" ? timeLabel(duration) : callState === "noAnswer" ? "No answer" : callState === "ended" ? "Ended" : "Connecting";
+  const label = incoming ? "Incoming call" : callState === "calling" ? `Calling ${peer.name}...` : callState === "ringingOffline" ? `Ringing ${peer.name}'s phone...` : callState === "ringing" ? `Ringing ${peer.name}...` : callState === "reconnecting" ? "Reconnecting" : callState === "connected" ? timeLabel(duration) : callState === "noAnswer" ? "No answer" : callState === "failed" ? "Could not connect" : callState === "ended" ? "Ended" : "Connecting";
   const answer = async () => { try { await acceptCall(); } catch (error) { showDialog("Could not answer", error.message || "Check microphone and camera permissions."); } };
   const Control = ({ name, label: text, onPress, active = false, danger = false }) => <Pressable accessibilityRole="button" accessibilityLabel={text} onPress={onPress} style={[styles.control, { backgroundColor: danger ? "#C62828" : active ? theme.primary : "#34312E" }]}><Icon name={name} size={24} color="#FFFFFF" /><Text style={styles.controlText}>{text}</Text></Pressable>;
 

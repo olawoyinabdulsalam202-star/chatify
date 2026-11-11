@@ -96,7 +96,7 @@ export default function AppInstallBanner() {
       {apkUrl && (
         <div className="relative shrink-0">
           <button type="button" onClick={() => setShowQr((open) => !open)} aria-expanded={showQr} className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-cyan-500 px-3 text-xs font-medium text-white hover:bg-cyan-600">
-            <DownloadIcon aria-hidden className="size-4" /> Get the app
+            <DownloadIcon aria-hidden className="size-4" /> Download for Android
           </button>
           {showQr && (
             <div className="absolute right-0 top-full z-30 mt-2 w-52 rounded-xl border border-slate-700 bg-slate-900 p-3 shadow-xl">
@@ -104,6 +104,7 @@ export default function AppInstallBanner() {
               <a href={apkUrl} target="_blank" rel="noreferrer" className="mt-2 block text-center text-xs font-medium text-cyan-400 hover:text-cyan-300">Open APK download</a>
             </div>
           )}
+          <span className="mt-1 block max-w-44 text-[10px] leading-tight text-slate-400">Install it from the file you download. If Android asks, allow installs from this source.</span>
         </div>
       )}
       <button type="button" onClick={dismiss} aria-label="Dismiss app install banner" title="Dismiss" className="grid size-8 shrink-0 place-items-center rounded-full text-slate-400 hover:bg-white/10 hover:text-white">

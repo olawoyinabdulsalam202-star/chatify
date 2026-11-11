@@ -77,13 +77,21 @@ export function initNotificationChannels() {
   if (!channelInitialization) {
     channelInitialization = (async () => {
       await notifee.deleteChannel("messages").catch(() => {});
-      await Promise.all([
-        notifee.createChannel({ id: "messages-v2", name: "Messages", importance: AndroidImportance.HIGH, sound: "default", vibration: true, vibrationPattern: [0, 250, 200, 250], lights: true, lightColor: "#C2410C", visibility: AndroidVisibility.PRIVATE }),
-        notifee.createChannel({ id: "status", name: "Status", importance: AndroidImportance.DEFAULT, sound: "default", vibration: true, lights: true, lightColor: "#C2410C", visibility: AndroidVisibility.PRIVATE }),
-        notifee.createChannel({ id: "social", name: "Friends and reactions", importance: AndroidImportance.DEFAULT, sound: "default", vibration: true, lights: true, lightColor: "#C2410C", visibility: AndroidVisibility.PRIVATE }),
-        notifee.createChannel({ id: CALL_CHANNEL, name: "Incoming calls", importance: AndroidImportance.HIGH, sound: "default", vibration: true, vibrationPattern: [0, 900, 500, 900] }),
-        notifee.createChannel({ id: "connection", name: "Connection", importance: AndroidImportance.LOW, sound: null, vibration: false, badge: false }),
-      ]);
+      const channels = [
+        { id: "messages-v2", name: "Messages", importance: AndroidImportance.HIGH, sound: "default", vibration: true, vibrationPattern: [200, 300], lights: true, lightColor: "#C2410C", visibility: AndroidVisibility.PRIVATE },
+        { id: "status", name: "Status", importance: AndroidImportance.DEFAULT, sound: "default", vibration: true, lights: true, lightColor: "#C2410C", visibility: AndroidVisibility.PRIVATE },
+        { id: "social", name: "Friends and reactions", importance: AndroidImportance.DEFAULT, sound: "default", vibration: true, lights: true, lightColor: "#C2410C", visibility: AndroidVisibility.PRIVATE },
+        { id: CALL_CHANNEL, name: "Incoming calls", importance: AndroidImportance.HIGH, sound: "default", vibration: true, vibrationPattern: [300, 500, 300, 500] },
+        { id: "connection", name: "Connection", importance: AndroidImportance.LOW, sound: null, vibration: false, badge: false },
+      ];
+
+      await Promise.all(channels.map(async (channel) => {
+        try {
+          await notifee.createChannel(channel);
+        } catch (error) {
+          console.warn(`Notification channel ${channel.id} could not be created:`, error.message);
+        }
+      }));
     })();
   }
   return channelInitialization;
@@ -201,8 +209,12 @@ if (nativeMessagingReady) {
 }
 
 export async function dismissIncomingCall(callId) {
-  if (callId) await notifee.cancelNotification(`call-${callId}`);
-  else await notifee.cancelAllNotifications();
+  try {
+    if (callId) await notifee.cancelNotification(`call-${callId}`);
+    else await notifee.cancelAllNotifications();
+  } catch (error) {
+    console.warn("CALL: incoming notification cleanup failed", error.message);
+  }
 }
 
 export async function clearChatNotifications(chatId) {

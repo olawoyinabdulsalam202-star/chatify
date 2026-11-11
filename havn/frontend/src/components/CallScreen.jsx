@@ -105,7 +105,7 @@ function CallScreen() {
           />
         </>
       ) : (
-        <audio ref={remoteAudioRef} autoPlay playsInline />
+        <audio ref={remoteAudioRef} autoPlay playsInline muted={false} />
       )}
 
       {needsAudioTap && (
@@ -130,7 +130,7 @@ function CallScreen() {
           {peer.isBadged && <VerifiedBadge className="w-4 h-4" />}
         </h3>
         <p className="text-white/70 text-sm drop-shadow">
-          {callState === "calling" ? `Calling ${peer.name}...` : callState === "ringing-offline" ? `Ringing ${peer.name}'s phone...` : callState === "ringing" ? `Ringing ${peer.name}...` : callState === "noAnswer" ? "No answer" : elapsed}
+          {callState === "calling" ? `Calling ${peer.name}...` : callState === "ringing-offline" ? `Ringing ${peer.name}'s phone...` : callState === "ringing" ? `Ringing ${peer.name}...` : callState === "connecting" ? "Connecting" : callState === "reconnecting" ? "Reconnecting" : callState === "noAnswer" ? "No answer" : elapsed}
         </p>
       </div>
 
@@ -141,7 +141,7 @@ function CallScreen() {
             isMuted ? "bg-white text-slate-900" : "bg-white/20 text-white hover:bg-white/30"
           }`}
         >
-          {isMuted ? <MicOffIcon className="w-5 h-5" /> : <MicIcon className="w-5 h-5" />}
+          {isMuted ? <MicOffIcon className="w-5 h-5 text-slate-900" /> : <MicIcon className="w-5 h-5 text-white" />}
         </button>
 
         {isVideo && (
@@ -151,7 +151,7 @@ function CallScreen() {
               isCameraOff ? "bg-white text-slate-900" : "bg-white/20 text-white hover:bg-white/30"
             }`}
           >
-            {isCameraOff ? <VideoOffIcon className="w-5 h-5" /> : <VideoIcon className="w-5 h-5" />}
+            {isCameraOff ? <VideoOffIcon className="w-5 h-5 text-slate-900" /> : <VideoIcon className="w-5 h-5 text-white" />}
           </button>
         )}
 

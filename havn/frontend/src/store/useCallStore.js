@@ -4,17 +4,46 @@ import { useAuthStore } from "./useAuthStore";
 import { startRingtone, stopRingtone, startVibration } from "../lib/audioUnlock";
 import { axiosInstance } from "../lib/axios";
 
-// ICE server credentials are fetched from the authenticated API for each call.
-let ICE_SERVERS = { iceServers: [], iceTransportPolicy: "all" };
+const STUN_FALLBACK = [{ urls: "stun:stun.l.google.com:19302" }];
+let ICE_SERVERS = { iceServers: STUN_FALLBACK, iceTransportPolicy: "all" };
+let statsLoggedCallId = null;
 
 async function loadIceServers() {
-  const { data } = await axiosInstance.get("/calls/ice-servers");
-  ICE_SERVERS = { iceServers: data.iceServers || [], iceTransportPolicy: data.iceTransportPolicy || "all" };
+  try {
+    const { data } = await axiosInstance.get("/calls/ice-servers");
+    ICE_SERVERS = {
+      iceServers: data.iceServers?.length ? data.iceServers : STUN_FALLBACK,
+      iceTransportPolicy: data.iceTransportPolicy || "all",
+    };
+  } catch (error) {
+    console.warn("CALL: ICE config unavailable; using STUN fallback", error.message);
+    ICE_SERVERS = { iceServers: STUN_FALLBACK, iceTransportPolicy: "all" };
+  }
   return ICE_SERVERS;
 }
 let peerConnection = null;
 let callSocketHandlers = null;
 let callEndTimer = null;
+let remoteDescriptionPending = false;
+let connectTimer = null;
+let disconnectTimer = null;
+let iceRestartAttempted = false;
+let localIceRestartInProgress = false;
+let remoteIceRestartReady = false;
+let remoteRestartOfferReceived = false;
+let isCallInitiator = false;
+const endedCallIds = new Set();
+
+function safeCallEffect(name, action) {
+  try {
+    const result = action();
+    result?.catch?.((error) => console.warn(`CALL: ${name} failed`, error.message));
+    return result;
+  } catch (error) {
+    console.warn(`CALL: ${name} failed`, error.message);
+    return null;
+  }
+}
 
 // ICE candidates that arrived before we could use them.
 //
@@ -25,74 +54,191 @@ let callEndTimer = null;
 // entire first burst was gone. addIceCandidate also throws if the remote
 // description isn't set yet, which is a second window where they were lost.
 //
-// With iceTransportPolicy:"relay" there are only a handful of candidates in
-// total, so losing that first burst can leave no usable route — the call
-// "connects" and carries no audio. Buffering them and flushing once the
-// connection is ready is what closes both windows.
+// Buffer candidates until the matching remote description is ready.
 let pendingCandidates = [];
 
-async function addOrQueueCandidate(candidate) {
-  if (!candidate) return;
-  if (!peerConnection || !peerConnection.remoteDescription) {
-    pendingCandidates.push(candidate);
+function makeCallId() {
+  return globalThis.crypto?.randomUUID?.() || `call-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function rememberEndedCall(callId) {
+  if (!callId) return;
+  endedCallIds.add(String(callId));
+  if (endedCallIds.size > 100) endedCallIds.delete(endedCallIds.values().next().value);
+}
+
+async function addOrQueueCandidate(candidate, callId, iceRestart = false) {
+  if (!candidate || (callId && endedCallIds.has(String(callId)))) return;
+  const activeCallId = useCallStore.getState().callId;
+  if (activeCallId && callId && String(activeCallId) !== String(callId)) return;
+  if (iceRestart && !remoteRestartOfferReceived) remoteIceRestartReady = false;
+  if (!peerConnection || !peerConnection.remoteDescription || remoteDescriptionPending || (iceRestart && !remoteIceRestartReady)) {
+    pendingCandidates.push({ candidate, callId: callId ? String(callId) : null, iceRestart });
     return;
   }
   try {
     await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
   } catch (error) {
-    console.log("addIceCandidate error:", error);
+    console.warn("CALL: ICE candidate rejected", error.message);
   }
 }
 
-async function flushPendingCandidates() {
+async function flushPendingCandidates(callId) {
   if (!peerConnection || !peerConnection.remoteDescription) return;
-  const queued = pendingCandidates;
-  pendingCandidates = [];
-  for (const candidate of queued) {
+  const queued = [];
+  pendingCandidates = pendingCandidates.filter((item) => {
+    if ((!item.callId || String(item.callId) === String(callId)) && (!item.iceRestart || remoteIceRestartReady)) {
+      queued.push(item);
+      return false;
+    }
+    return true;
+  });
+  for (const item of queued) {
     try {
-      await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
+      await peerConnection.addIceCandidate(new RTCIceCandidate(item.candidate));
     } catch (error) {
-      console.log("addIceCandidate (flush) error:", error);
+      console.warn("CALL: ICE candidate rejected during flush", error.message);
     }
   }
 }
 
-function createPeerConnection(getTargetId) {
+function clearCallTimers() {
+  clearTimeout(callEndTimer);
+  clearTimeout(connectTimer);
+  clearTimeout(disconnectTimer);
+  callEndTimer = null;
+  connectTimer = null;
+  disconnectTimer = null;
+}
+
+function startConnectTimeout(get) {
+  if (connectTimer) return;
+  const callId = String(get().callId || "");
+  connectTimer = setTimeout(() => {
+    if (String(get().callId || "") !== callId || get().callState === "active") return;
+    get().endCall();
+    toast.error("Couldn't connect the call. Check your connection.");
+  }, 20_000);
+}
+
+function markConnected(set, get, pc) {
+  if (peerConnection !== pc) return;
+  clearTimeout(connectTimer);
+  connectTimer = null;
+  clearTimeout(disconnectTimer);
+  disconnectTimer = null;
+  remoteIceRestartReady = true;
+  localIceRestartInProgress = false;
+  const state = get();
+  set({ callState: "active", callStartedAt: state.callStartedAt || Date.now() });
+  if (statsLoggedCallId !== state.callId) {
+    statsLoggedCallId = state.callId;
+    logSelectedCandidatePair(pc);
+  }
+}
+
+async function logSelectedCandidatePair(pc) {
+  try {
+    const stats = await pc.getStats();
+    const reports = [];
+    stats.forEach((report) => reports.push(report));
+    let pair = reports.find((report) => report.type === "candidate-pair" && report.selected);
+    pair ||= reports.find((report) => report.type === "candidate-pair" && report.state === "succeeded" && report.nominated);
+    if (!pair) {
+      const transport = reports.find((report) => report.type === "transport" && report.selectedCandidatePairId);
+      pair = transport && reports.find((report) => report.id === transport.selectedCandidatePairId);
+    }
+    const local = pair && reports.find((report) => report.id === pair.localCandidateId);
+    const remote = pair && reports.find((report) => report.id === pair.remoteCandidateId);
+    console.info("CALL: selected candidate pair", `${local?.candidateType || "unknown"}/${remote?.candidateType || "unknown"}`);
+  } catch (error) {
+    console.warn("CALL: selected candidate pair stats unavailable", error.message);
+  }
+}
+
+function isPeerConnected(pc) {
+  return pc.connectionState === "connected" || pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed";
+}
+
+function scheduleIceRestart(pc, get) {
+  clearTimeout(disconnectTimer);
+  disconnectTimer = setTimeout(async () => {
+    const state = get();
+    if (peerConnection !== pc || (!(["disconnected", "failed"].includes(pc.connectionState)) && !(["disconnected", "failed"].includes(pc.iceConnectionState))) || iceRestartAttempted || !state.peer || !state.callId) return;
+    iceRestartAttempted = true;
+    remoteIceRestartReady = false;
+    useCallStore.setState({ callState: "reconnecting" });
+    startConnectTimeout(get);
+    try { pc.restartIce?.(); } catch (error) { console.warn("CALL: restartIce failed", error.message); }
+    if (!isCallInitiator) return;
+    localIceRestartInProgress = true;
+    try {
+      const offer = await pc.createOffer({ iceRestart: true, offerToReceiveAudio: true, ...(state.callType === "video" ? { offerToReceiveVideo: true } : {}) });
+      if (peerConnection !== pc || String(get().callId) !== String(state.callId)) return;
+      await pc.setLocalDescription(offer);
+      if (peerConnection !== pc || String(get().callId) !== String(state.callId)) return;
+      useAuthStore.getState().socket?.emit("callUser", { to: state.peer.id, offer, callType: state.callType, callId: state.callId, iceRestart: true });
+    } catch (error) {
+      console.warn("CALL: ICE restart failed", error.message);
+    }
+  }, pc.connectionState === "failed" || pc.iceConnectionState === "failed" ? 0 : 5000);
+}
+
+async function answerRestartOffer(offer, callId, get) {
+  const pc = peerConnection;
+  if (!pc || String(get().callId) !== String(callId)) return;
+  remoteRestartOfferReceived = true;
+  remoteIceRestartReady = false;
+  try {
+    remoteDescriptionPending = true;
+    await pc.setRemoteDescription(new RTCSessionDescription(offer));
+    remoteDescriptionPending = false;
+    if (peerConnection !== pc || String(get().callId) !== String(callId)) return;
+    remoteIceRestartReady = true;
+    await flushPendingCandidates(callId);
+    const answer = await pc.createAnswer();
+    localIceRestartInProgress = true;
+    await pc.setLocalDescription(answer);
+    if (peerConnection !== pc || String(get().callId) !== String(callId)) return;
+    useAuthStore.getState().socket?.emit("answerCall", { to: get().peer.id, answer, callId, iceRestart: true });
+  } catch (error) {
+    remoteDescriptionPending = false;
+    console.warn("CALL: ICE restart answer failed", error.message);
+  }
+}
+
+function createPeerConnection(getTargetId, callId, callType, set, get) {
   const pc = new RTCPeerConnection(ICE_SERVERS);
+  peerConnection = pc;
 
   pc.onicecandidate = (event) => {
     if (event.candidate) {
       const socket = useAuthStore.getState().socket;
       const to = getTargetId();
-      if (socket && to) socket.emit("iceCandidate", { to, candidate: event.candidate });
+      const type = event.candidate.candidate.match(/\btyp\s+(host|srflx|relay)\b/)?.[1] || "unknown";
+      console.log("CALL: ICE candidate type", type);
+      if (socket && to) socket.emit("iceCandidate", { to, candidate: event.candidate, callId, iceRestart: localIceRestartInProgress });
+    } else {
+      console.log("CALL: ICE candidate end");
     }
   };
-
-  // The API may require relayed media to protect each caller's IP address.
-  // peer-to-peer path so neither caller can see the other's IP. The cost is
-  // that a TURN server becomes mandatory: if every one of them is unreachable,
-  // over quota, or rejecting the shared public credentials, ICE never finds a
-  // route and NO MEDIA FLOWS AT ALL. The call still shows as connected and
-  // simply has no sound — indistinguishable from "the call is muted".
-  //
-  // Without this handler that failure is completely silent. Surfacing it turns
-  // a mystery into something diagnosable.
   pc.oniceconnectionstatechange = () => {
-    if (pc.iceConnectionState === "failed") {
-      console.error(
-        "WebRTC ICE failed — no media route. All TURN servers are unreachable or " +
-          "rejected the credentials. Because iceTransportPolicy is 'relay' (to keep " +
-          "IP addresses private), there is no direct fallback. Configure your own " +
-          "TURN server through the API's TURN_URLS and credential settings."
-      );
-      toast.error("Couldn't connect the call — no media route available");
-    }
+    const state = pc.iceConnectionState;
+    console.info("CALL: ICE connection state", state);
+    if (state === "connected" || state === "completed") markConnected(set, get, pc);
+    if (state === "disconnected" || state === "failed") scheduleIceRestart(pc, get);
   };
-
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === "failed") {
-      console.error("WebRTC peer connection failed.");
-    }
+    const state = pc.connectionState;
+    console.info("CALL: connection state", state);
+    if (state === "connected") markConnected(set, get, pc);
+    if (state === "disconnected" || state === "failed") scheduleIceRestart(pc, get);
+  };
+  pc.onicegatheringstatechange = () => console.log("CALL: ICE gathering state", pc.iceGatheringState);
+
+  pc.ontrack = (event) => {
+    const stream = event.streams?.[0] || new MediaStream([event.track]);
+    useCallStore.setState({ remoteStream: stream });
   };
 
   return pc;
@@ -127,27 +273,24 @@ export const useCallStore = create((set, get) => ({
         video: callType === "video",
       });
 
+      clearCallTimers();
+      pendingCandidates = [];
+      iceRestartAttempted = false;
+      localIceRestartInProgress = false;
+      remoteIceRestartReady = false;
+      remoteRestartOfferReceived = false;
+      isCallInitiator = true;
+      const callId = makeCallId();
+      set({ callId, callState: "calling", callType, peer: { id: targetUser._id, name: targetUser.fullName, avatar: targetUser.profilePic, isBadged: targetUser.isBadged }, localStream, callStartedAt: null });
       await loadIceServers();
-      peerConnection = createPeerConnection(() => get().peer?.id);
+      console.log("CALL: ICE server URLs", ICE_SERVERS.iceServers.map((server) => server.urls));
+      peerConnection = createPeerConnection(() => get().peer?.id, callId, callType, set, get);
       localStream.getTracks().forEach((track) => peerConnection.addTrack(track, localStream));
-
-      peerConnection.ontrack = (event) => {
-        set({ remoteStream: event.streams[0] });
-      };
-
-      const offer = await peerConnection.createOffer();
+      const offer = await peerConnection.createOffer({ offerToReceiveAudio: true, ...(callType === "video" ? { offerToReceiveVideo: true } : {}) });
       await peerConnection.setLocalDescription(offer);
-
-      set({
-        callState: "calling",
-        callType,
-        peer: { id: targetUser._id, name: targetUser.fullName, avatar: targetUser.profilePic, isBadged: targetUser.isBadged },
-        localStream,
-      });
-
-      socket.emit("callUser", { to: targetUser._id, offer, callType });
+      socket.emit("callUser", { to: targetUser._id, offer, callType, callId });
     } catch (error) {
-      console.log("startCall error:", error);
+      console.log("CALL: startCall failed", error.message);
       toast.error("Couldn't access camera/microphone");
       get().resetCall();
     }
@@ -155,13 +298,13 @@ export const useCallStore = create((set, get) => ({
 
   acceptCall: async () => {
     const socket = useAuthStore.getState().socket;
-    const { incomingOffer, peer, callType, stopVibration } = get();
+    const { incomingOffer, peer, callType, callId, stopVibration } = get();
     if (!socket || !incomingOffer || !peer) return;
 
     // Answering doesn't pass through resetCall, so the ringtone has to be
     // silenced here or it keeps looping over the live conversation.
-    stopRingtone();
-    stopVibration?.();
+    safeCallEffect("stop ringtone", stopRingtone);
+    if (stopVibration) safeCallEffect("stop vibration", stopVibration);
     set({ ringtoneBlocked: false, stopVibration: null });
 
     try {
@@ -170,26 +313,36 @@ export const useCallStore = create((set, get) => ({
         video: callType === "video",
       });
 
+      if (String(get().callId) !== String(callId) || get().callState === "idle") {
+        localStream.getTracks().forEach((track) => { try { track.stop(); } catch {} });
+        return;
+      }
       await loadIceServers();
-      peerConnection = createPeerConnection(() => get().peer?.id);
+      console.log("CALL: ICE server URLs", ICE_SERVERS.iceServers.map((server) => server.urls));
+      peerConnection = createPeerConnection(() => get().peer?.id, get().callId, callType, set, get);
       localStream.getTracks().forEach((track) => peerConnection.addTrack(track, localStream));
-
-      peerConnection.ontrack = (event) => {
-        set({ remoteStream: event.streams[0] });
-      };
-
+      remoteDescriptionPending = true;
       await peerConnection.setRemoteDescription(new RTCSessionDescription(incomingOffer));
+      remoteDescriptionPending = false;
+      remoteIceRestartReady = true;
       // Candidates that arrived while this side was merely ringing are now
       // addable — without this flush the caller's first burst stays stranded.
-      await flushPendingCandidates();
+      await flushPendingCandidates(get().callId);
       const answer = await peerConnection.createAnswer();
       await peerConnection.setLocalDescription(answer);
 
       socket.emit("answerCall", { to: peer.id, answer, callId: get().callId });
 
-      set({ callState: "active", localStream, incomingOffer: null, callStartedAt: Date.now() });
+      set({ localStream, incomingOffer: null });
+      if (isPeerConnected(peerConnection)) {
+        markConnected(set, get, peerConnection);
+      } else if (get().callState !== "active") {
+        set({ callState: "connecting", callStartedAt: null });
+        startConnectTimeout(get);
+      }
     } catch (error) {
-      console.log("acceptCall error:", error);
+      remoteDescriptionPending = false;
+      console.log("CALL: acceptCall failed", error.message);
       toast.error("Couldn't access camera/microphone");
       get().declineCall();
     }
@@ -222,24 +375,37 @@ export const useCallStore = create((set, get) => ({
   },
 
   resetCall: () => {
-    if (callEndTimer) clearTimeout(callEndTimer);
-    callEndTimer = null;
-    const { localStream, stopVibration } = get();
+    clearCallTimers();
+    const { localStream, stopVibration, callId } = get();
+    rememberEndedCall(callId);
 
     // Every path out of a call funnels through here — decline, hang up, remote
     // end, remote decline, unavailable, and accept. Stopping the ringtone in
     // this one place is what guarantees it can't keep playing after the call is
     // over, which is the failure mode of stopping it in a component cleanup.
-    stopRingtone();
-    stopVibration?.();
+    safeCallEffect("stop ringtone", stopRingtone);
+    if (stopVibration) safeCallEffect("stop vibration", stopVibration);
 
-    localStream?.getTracks().forEach((track) => track.stop());
+    localStream?.getTracks().forEach((track) => {
+      try { track.stop(); } catch (error) { console.warn("CALL: track cleanup failed", error.message); }
+    });
     if (peerConnection) {
-      peerConnection.close();
+      peerConnection.onicecandidate = null;
+      peerConnection.ontrack = null;
+      peerConnection.oniceconnectionstatechange = null;
+      peerConnection.onconnectionstatechange = null;
+      peerConnection.onicegatheringstatechange = null;
+      try { peerConnection.close(); } catch (error) { console.warn("CALL: peer cleanup failed", error.message); }
       peerConnection = null;
     }
     // Don't let one call's stranded candidates leak into the next one.
     pendingCandidates = [];
+    remoteDescriptionPending = false;
+    iceRestartAttempted = false;
+    localIceRestartInProgress = false;
+    remoteIceRestartReady = false;
+    remoteRestartOfferReceived = false;
+    isCallInitiator = false;
     set({
       callState: "idle",
       callType: null,
@@ -266,12 +432,27 @@ export const useCallStore = create((set, get) => ({
     if (callSocketHandlers) return;
 
     const handlers = {
-      incomingCall: ({ callId, from, fromName, fromAvatar, fromIsBadged, offer, callType }) => {
-        if (get().callState !== "idle") {
-          // Busy — auto-decline so the caller isn't left hanging.
-          socket.emit("declineCall", { to: from });
+      incomingCall: (payload) => {
+        const { callId, from, fromName, fromAvatar, fromIsBadged, offer, callType, iceRestart } = payload;
+        const current = get();
+        if (iceRestart && String(current.callId) === String(callId) && String(current.peer?.id) === String(from)) {
+          remoteRestartOfferReceived = true;
+          remoteIceRestartReady = false;
+          answerRestartOffer(offer, callId, get);
           return;
         }
+        if (get().callState !== "idle") {
+          // Busy — auto-decline so the caller isn't left hanging.
+          socket.emit("declineCall", { to: from, callId });
+          return;
+        }
+        clearCallTimers();
+        pendingCandidates = pendingCandidates.filter((item) => String(item.callId) === String(callId));
+        iceRestartAttempted = false;
+        isCallInitiator = false;
+        localIceRestartInProgress = false;
+        remoteIceRestartReady = false;
+        remoteRestartOfferReceived = false;
         set({
           callState: "ringing",
           callId,
@@ -286,27 +467,46 @@ export const useCallStore = create((set, get) => ({
         // on Settings, the admin dashboard, or any non-chat route set the state
         // but never played a sound — the call was "silenced" purely because
         // nothing rendered to start it.
-        startRingtone().then((playing) => {
+        safeCallEffect("start ringtone", () => startRingtone())?.then((playing) => {
           // Ignore a late resolve for a call that's already been handled.
           if (get().callState !== "ringing") {
-            stopRingtone();
+            safeCallEffect("stop ringtone", stopRingtone);
             return;
           }
           if (!playing) {
             // Autoplay refused: vibrate instead and let the modal offer a
             // tap-to-enable-sound control.
-            set({ ringtoneBlocked: true, stopVibration: startVibration() });
+            const stopVibration = safeCallEffect("start vibration", startVibration);
+            set({ ringtoneBlocked: true, stopVibration: typeof stopVibration === "function" ? stopVibration : null });
           }
-        });
+        }).catch((error) => console.warn("CALL: ringtone failed", error.message));
       },
-      callAnswered: async ({ answer }) => {
-        if (!peerConnection) return;
-        await peerConnection.setRemoteDescription(new RTCSessionDescription(answer));
-        // The remote description is what makes queued candidates addable.
-        await flushPendingCandidates();
-        set({ callState: "active", callStartedAt: Date.now() });
+      callAnswered: async ({ answer, from, callId, iceRestart }) => {
+        if (!peerConnection || String(get().peer?.id) !== String(from)) return;
+        const pc = peerConnection;
+        try {
+          remoteDescriptionPending = true;
+          await pc.setRemoteDescription(new RTCSessionDescription(answer));
+          remoteDescriptionPending = false;
+          if (peerConnection !== pc || String(get().callId) !== String(callId || get().callId)) return;
+          if (iceRestart || iceRestartAttempted) {
+            remoteRestartOfferReceived = true;
+            remoteIceRestartReady = true;
+          }
+          await flushPendingCandidates(callId || get().callId);
+          if (isPeerConnected(pc)) markConnected(set, get, pc);
+          else {
+            set({ callState: "connecting", callStartedAt: null });
+            startConnectTimeout(get);
+          }
+        } catch (error) {
+          remoteDescriptionPending = false;
+          console.warn("CALL: remote answer could not be applied", error.message);
+        }
       },
-      callNoAnswer: () => {
+      callNoAnswer: ({ callId } = {}) => {
+        if (callId && String(get().callId) !== String(callId)) return;
+        rememberEndedCall(get().callId);
         set({ callState: "noAnswer" });
         toast.error("No answer");
         if (callEndTimer) clearTimeout(callEndTimer);
@@ -314,15 +514,18 @@ export const useCallStore = create((set, get) => ({
       },
       callStarted: ({ callId }) => set({ callId }),
       callRinging: ({ callId, state }) => { if (state === "ringing offline") set({ callId, callState: "ringing-offline" }); },
-      iceCandidate: async ({ candidate }) => {
+      iceCandidate: async ({ candidate, from, callId, iceRestart }) => {
         // Queues instead of dropping when the connection isn't ready yet.
-        await addOrQueueCandidate(candidate);
+        if (get().peer && String(get().peer.id) !== String(from)) return;
+        await addOrQueueCandidate(candidate, callId, iceRestart);
       },
-      callDeclined: () => {
+      callDeclined: ({ from, callId }) => {
+        if (String(get().peer?.id) !== String(from) || String(get().callId) !== String(callId)) return;
         toast.error(`${get().peer?.name || "They"} declined the call`);
         get().resetCall();
       },
-      callEnded: () => {
+      callEnded: ({ from, callId }) => {
+        if (String(get().peer?.id) !== String(from) || String(get().callId) !== String(callId)) return;
         toast(`Call ended`);
         get().resetCall();
       },

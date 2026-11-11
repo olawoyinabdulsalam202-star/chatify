@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Component, useEffect, useRef, useState } from "react";
 import { Stack, useLocalSearchParams, usePathname, useRootNavigationState, useRouter } from "expo-router";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
@@ -12,7 +12,7 @@ import UpdateRequired from "../components/UpdateRequired";
 import UpdateBanner from "../components/UpdateBanner";
 import AppDialog from "../components/AppDialog";
 import Toast from "../components/Toast";
-import { AppState, Platform, View } from "react-native";
+import { AppState, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import messaging from "@react-native-firebase/messaging";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
@@ -63,15 +63,15 @@ function RootNavigation() {
     hydrate();
     hydrateSound();
     api("/app/version").then((result) => {
-      const android = result.android || null;
-      if (!android) return;
+      const android = result.android || result;
+      if (!android?.latestVersion || !android?.minVersion) return;
       const installedVersion = Constants.expoConfig?.version || "1.0.0";
       setAndroidRelease({
         ...android,
         required: compareVersion(installedVersion, android.minVersion) < 0,
         available: compareVersion(installedVersion, android.latestVersion) < 0,
       });
-    }).catch((error) => console.warn("App version check failed:", error.message));
+    }).catch(() => {});
   }, [hydrate, setAndroidRelease]);
 
   useEffect(() => {
@@ -223,6 +223,39 @@ function RootNavigation() {
   </View>;
 }
 
-export default function RootLayout() {
-  return <GestureHandlerRootView style={{ flex: 1 }}><SafeAreaProvider><RootNavigation /><StatusBar style="auto" /></SafeAreaProvider></GestureHandlerRootView>;
+class AppErrorBoundary extends Component {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  componentDidCatch() {
+    console.error("Havn render error boundary caught an error");
+  }
+
+  render() {
+    const theme = this.props.theme;
+    if (this.state.hasError) {
+      return <View style={[styles.errorScreen, { backgroundColor: theme.background }]}>
+        <Text allowFontScaling style={[styles.errorTitle, { color: theme.text, fontFamily: theme.fontFamily }]}>Something went wrong</Text>
+        <Pressable accessibilityRole="button" onPress={() => this.setState({ hasError: false })} style={[styles.restartButton, { backgroundColor: theme.primary }]}>
+          <Text allowFontScaling style={styles.restartText}>Restart</Text>
+        </Pressable>
+      </View>;
+    }
+    return this.props.children;
+  }
 }
+
+export default function RootLayout() {
+  const theme = useTheme();
+  return <AppErrorBoundary theme={theme}><GestureHandlerRootView style={{ flex: 1 }}><SafeAreaProvider><RootNavigation /><StatusBar style="auto" /></SafeAreaProvider></GestureHandlerRootView></AppErrorBoundary>;
+}
+
+const styles = StyleSheet.create({
+  errorScreen: { flex: 1, justifyContent: "center", alignItems: "center", padding: 24, gap: 18 },
+  errorTitle: { fontSize: 22, fontWeight: "700", textAlign: "center" },
+  restartButton: { minHeight: 48, minWidth: 140, borderRadius: 14, alignItems: "center", justifyContent: "center", paddingHorizontal: 20 },
+  restartText: { color: "#FFFFFF", fontSize: 16, fontWeight: "700" },
+});

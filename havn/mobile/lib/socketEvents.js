@@ -27,15 +27,31 @@ export function bindSocketEvents(socket) {
   socket.on("connect_error", () => setOffline(true));
   socket.on("incomingCall", (payload) => useCallStore.getState().receiveCall(payload));
   socket.on("callStarted", ({ callId }) => useCallStore.setState({ callId }));
-  socket.on("callAnswered", (payload) => useCallStore.getState().onAnswered(payload));
-  socket.on("iceCandidate", ({ candidate }) => useCallStore.getState().onCandidate(candidate));
-  socket.on("callDeclined", () => useCallStore.getState().finishRemoteCall("ended"));
-  socket.on("callEnded", () => useCallStore.getState().finishRemoteCall("ended"));
+  socket.on("callAnswered", (payload) => {
+    const state = useCallStore.getState();
+    if (String(state.peer?.id) === String(payload.from) && String(state.callId) === String(payload.callId)) state.onAnswered(payload);
+  });
+  socket.on("iceCandidate", (payload) => {
+    const state = useCallStore.getState();
+    if ((!state.peer || String(state.peer.id) === String(payload.from)) && (!state.callId || String(state.callId) === String(payload.callId))) {
+      state.onCandidate(payload);
+    }
+  });
+  socket.on("callDeclined", (payload) => {
+    const state = useCallStore.getState();
+    if (String(state.peer?.id) === String(payload.from) && String(state.callId) === String(payload.callId)) state.finishRemoteCall("ended");
+  });
+  socket.on("callEnded", (payload) => {
+    const state = useCallStore.getState();
+    if (String(state.peer?.id) === String(payload.from) && String(state.callId) === String(payload.callId)) state.finishRemoteCall("ended");
+  });
   socket.on("callUnavailable", ({ message, reconnecting } = {}) => {
     showDialog("Call unavailable", message || (reconnecting ? "This contact is reconnecting. Try again shortly." : "This contact is offline."));
     useCallStore.getState().finishRemoteCall("ended");
   });
-  socket.on("callNoAnswer", () => useCallStore.getState().finishRemoteCall("noAnswer"));
+  socket.on("callNoAnswer", (payload) => {
+    if (String(useCallStore.getState().callId) === String(payload.callId)) useCallStore.getState().finishRemoteCall("noAnswer");
+  });
   socket.on("callRinging", ({ callId, state }) => useCallStore.setState({ callId, callState: state === "ringing offline" ? "ringingOffline" : "ringing" }));
   socket.on("callCancelled", () => useCallStore.getState().cleanup());
   socket.on("getOnlineUsers", (ids) => usePresenceStore.getState().setOnlineUsers(ids));

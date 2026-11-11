@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Download, Smartphone, X } from "lucide-react";
+import { Download, QrCode, Smartphone, X } from "lucide-react";
 import { axiosInstance } from "../lib/axios";
 import { useAuthStore } from "../store/useAuthStore";
 import { enablePushNotifications } from "../lib/push";
@@ -23,7 +23,9 @@ function dismissedAlready() {
 function getPlatform() {
   const userAgent = navigator.userAgent || "";
   const isIos = /iPhone|iPad|iPod/i.test(userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-  return { isAndroid: /Android/i.test(userAgent), isIos };
+  const isAndroid = /Android/i.test(userAgent);
+  const isDesktop = window.innerWidth >= 768 && !isAndroid && !/iPhone|iPad|iPod|Mobile|Tablet/i.test(userAgent) && !(navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  return { isAndroid, isIos, isDesktop };
 }
 
 async function getApkUrl() {
@@ -41,6 +43,7 @@ export default function AppDownloadNote({ variant = "note" }) {
   const [hidden, setHidden] = useState(dismissedAlready);
   const [permission, setPermission] = useState(() => window.Notification?.permission || "unsupported");
   const [permissionBusy, setPermissionBusy] = useState(false);
+  const [showQr, setShowQr] = useState(false);
   const [platform] = useState(getPlatform);
   const standalone = window.navigator.standalone === true || window.matchMedia?.("(display-mode: standalone)").matches;
 
@@ -89,12 +92,19 @@ export default function AppDownloadNote({ variant = "note" }) {
       <Smartphone aria-hidden className={`mt-0.5 size-4 shrink-0 ${variant === "section" ? "text-[#C2410C]" : "text-cyan-400"}`} />
       <div className="min-w-0 flex-1">
         <p className={variant === "section" ? "text-base leading-relaxed" : "leading-relaxed"}>{message}</p>
-        {platform.isAndroid && !apkUrl && <p className="mt-1 text-xs opacity-70">Android app coming soon</p>}
-        {platform.isAndroid && apkUrl && (
-          <a href={apkUrl} className="mt-2 inline-flex min-h-9 items-center gap-2 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-cyan-600">
-            <Download aria-hidden className="size-4" /> Download for Android
-          </a>
+        {!platform.isIos && !apkUrl && <p className="mt-1 text-xs opacity-70">Android app coming soon</p>}
+        {(platform.isAndroid || platform.isDesktop) && apkUrl && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <a href={apkUrl} className="inline-flex min-h-9 items-center gap-2 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-cyan-600">
+              <Download aria-hidden className="size-4" /> Download for Android
+            </a>
+            {platform.isDesktop && <div className="relative">
+              <button type="button" onClick={() => setShowQr((value) => !value)} aria-expanded={showQr} className="inline-flex min-h-9 items-center gap-2 rounded-lg border border-current/20 px-3 py-1.5 text-xs font-semibold"><QrCode aria-hidden className="size-4" /> QR code</button>
+              {showQr && <div className="absolute left-0 top-full z-30 mt-2 rounded-xl border border-slate-700 bg-slate-900 p-3 shadow-xl"><img src={`https://api.qrserver.com/v1/create-qr-code/?size=176x176&data=${encodeURIComponent(apkUrl)}`} alt="QR code to download Havn for Android" className="size-44 rounded-lg bg-white p-1" /><a href={apkUrl} target="_blank" rel="noreferrer" className="mt-2 block text-center text-xs font-medium text-cyan-400">Open APK download</a></div>}
+            </div>}
+          </div>
         )}
+        {apkUrl && (platform.isAndroid || platform.isDesktop) && <p className="mt-1 text-xs opacity-70">Install it from the file you download. If Android asks, allow installs from this source.</p>}
         {platform.isIos && standalone && permission !== "granted" && permission !== "unsupported" && (
           <button type="button" onClick={enableIosNotifications} disabled={permissionBusy} className="mt-2 min-h-9 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50">
             {permissionBusy ? "Enabling…" : "Enable notifications"}

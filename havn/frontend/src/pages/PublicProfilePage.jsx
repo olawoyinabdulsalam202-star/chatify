@@ -19,7 +19,7 @@ export default function PublicProfilePage() {
     ]).then(([profileResponse, versionResponse]) => {
       if (!active) return;
       setProfile(profileResponse.data);
-      setDownloadUrl(versionResponse?.data?.android?.apkUrl || "");
+      setDownloadUrl(versionResponse?.data?.apkUrl || versionResponse?.data?.android?.apkUrl || "");
     }).catch(() => { if (active) setProfile(null); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };

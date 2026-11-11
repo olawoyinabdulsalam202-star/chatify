@@ -72,7 +72,7 @@ export const ENV = {
   // Public Android release metadata.
   APP_LATEST_VERSION: process.env.APP_LATEST_VERSION || "1.0.0",
   APP_MIN_VERSION: process.env.APP_MIN_VERSION || "1.0.0",
-  APP_APK_URL: process.env.APP_APK_URL || "",
+  APP_APK_URL: process.env.APP_APK_URL === undefined ? "https://github.com/olawoyinabdulsalam202-star/chatify/releases/latest/download/havn.apk" : process.env.APP_APK_URL,
   APP_RELEASE_NOTES: process.env.APP_RELEASE_NOTES || "",
   PRESENCE_GRACE_MS: Math.max(0, Number.parseInt(process.env.PRESENCE_GRACE_MS || "300000", 10) || 300000),
   STUN_URLS: (process.env.STUN_URLS || process.env.CALL_STUN_URLS || "stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302").split(",").map((url) => url.trim()).filter(Boolean),
@@ -80,6 +80,8 @@ export const ENV = {
   TURN_USERNAME: process.env.TURN_USERNAME || "",
   TURN_CREDENTIAL: process.env.TURN_CREDENTIAL || "",
   TURN_STATIC_AUTH_SECRET: process.env.TURN_STATIC_AUTH_SECRET || "",
+  METERED_DOMAIN: process.env.METERED_DOMAIN || "",
+  METERED_API_KEY: process.env.METERED_API_KEY || "",
   // Comma-separated list of emails that get isAdmin:true automatically at
   // signup — the only way to bootstrap the first admin account.
   ADMIN_EMAILS: (process.env.ADMIN_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean),

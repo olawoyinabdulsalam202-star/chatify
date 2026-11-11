@@ -304,9 +304,9 @@ export default function SettingsSection() {
   const checkForUpdates = async () => {
     setCheckingUpdate(true); setUpdateInfo(null); setError(""); setNotice("");
     try {
-      const data = await api("/app/version"); const current = Constants.expoConfig?.version || "1.0.0"; const latest = data.android?.latestVersion || current;
+      const data = await api("/app/version"); const release = data.android || data; const current = Constants.expoConfig?.version || "1.0.0"; const latest = release.latestVersion || current;
       const compare = (a, b) => { const x = String(a).split(".").map(Number); const y = String(b).split(".").map(Number); for (let i = 0; i < Math.max(x.length, y.length); i += 1) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); } return 0; };
-      if (compare(current, latest) >= 0) setNotice("You are up to date."); else setUpdateInfo(data.android);
+      if (compare(current, latest) >= 0) setNotice("You are up to date."); else setUpdateInfo(release);
     } catch (err) { setError(err.message); }
     finally { setCheckingUpdate(false); }
   };
