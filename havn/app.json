@@ -1,0 +1,12 @@
+{
+  "expo": {
+    "extra": {
+      "eas": {
+        "projectId": "471c59b0-a58a-490f-9308-efacf1d2edaa"
+      }
+    },
+    "android": {
+      "package": "com.abdulbuillds.havn"
+    }
+  }
+}

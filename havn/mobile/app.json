@@ -46,9 +46,9 @@
         {
           "android": {
             "minSdkVersion": 24,
-            "enableMinifyInReleaseBuilds": false,
+            "enableMinifyInReleaseBuilds": true,
             "enableShrinkResourcesInReleaseBuilds": false,
-            "extraProguardRules": "-keep class androidx.work.** { *; }\n-keep class androidx.room.** { *; }\n-keep class * extends androidx.room.RoomDatabase { *; }\n-keep class androidx.startup.** { *; }\n-keep class app.notifee.** { *; }\n-keep class io.invertase.firebase.** { *; }\n-keep class com.oney.WebRTC.** { *; }\n-keep class org.webrtc.** { *; }\n-keepclassmembers class * { @androidx.annotation.Keep *; }"
+            "extraProguardRules": "-keep class * extends androidx.room.RoomDatabase { *; }\n-keep class androidx.work.impl.WorkDatabase_Impl { *; }\n-keep class androidx.work.** { *; }\n-dontwarn androidx.work.**\n-keep class androidx.room.** { *; }\n-keep class androidx.startup.** { *; }\n-keep class app.notifee.** { *; }\n-keep class io.invertase.firebase.** { *; }\n-keep class com.oney.WebRTC.** { *; }\n-keep class org.webrtc.** { *; }\n-keepclassmembers class * { @androidx.annotation.Keep *; }"
           }
         }
       ]
